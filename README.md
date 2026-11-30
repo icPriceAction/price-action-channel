@@ -20,7 +20,12 @@ Watch the complete breakdown of parameters, price action context, and chart exam
 
 ---
 
-## 🆕 What's New in v1.5.0
+## 🆕 What's New in v1.6.0
+
+- **Channels stay put on live charts:** Channels that reach into the right margin no longer shift or change angle a few seconds after drawing, when the next bar closes. This mostly affected tick charts, where NinjaTrader has to guess the time of bars that don't exist yet. The channel's end is now stored on the last closed bar plus a number of bars, so it stays exactly where you drew it.
+- **For NinjaScript developers:** The lines are still fully defined by the three anchors. The base end anchor no longer sits in the right margin; the new `ExtensionBars` property says how many bars the channel continues past the right-hand base anchor.
+
+### Earlier in v1.5.0
 
 - **Length Multiplier:** Anchor the channel on two swings as usual, and after the third click it automatically lengthens by 25% (default 1.25×), extending its right-hand end along the same angle and width. Set it to 2 to double the channel, or 1 to keep it exactly as drawn. Works the same on current and historical price action.
 - **Third click can lengthen too:** If your third click (the width point) is further right than the second click, the channel first reaches out to it, then the multiplier is applied. It never shortens the channel.
@@ -110,6 +115,7 @@ If this tool saves you screen time, improves your execution, or cleans up your c
 
 ## 📝 Changelog
 
+- **v1.6.0** - Fix: channels reaching into the right margin no longer shift or change angle when new bars form (tick charts). New `ExtensionBars` property for NinjaScript developers.
 - **v1.5.0** - New Length Multiplier setting (default 1.25×) lengthens hand-drawn channels after click 3; click 3 can push the end further right before the multiplier is applied; faint ghost preview of the extra length while drawing.
 - **v1.4.1** - Fix: clicking or double-clicking the fill no longer briefly selects the channel or opens its properties.
 - **v1.4.0** - Click-through fill (select and move the channel by its lines only); ray-style base line preview after click 1; full channel preview with ray guides after click 2; hidden midline no longer catches clicks.

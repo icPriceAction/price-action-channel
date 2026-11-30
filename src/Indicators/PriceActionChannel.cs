@@ -2,7 +2,7 @@
 // Tool Name:    Price Action Channel
 // Class:        PriceActionChannel
 // Category:     Drawing Tool
-// Version:      1.5.0
+// Version:      1.6.0
 // Platform:     NinjaTrader 8.0+
 // Author:       Istvan Cebrian
 // Brand:        icPriceAction
@@ -18,6 +18,12 @@
 //               vertical ends, optional extensions and on-chart handles for length, width and rotation.
 //
 // Changelog:
+//   v1.6.0 (2026-11-30) - Fix: channels reaching into the right margin no longer shift or change angle when new
+//                         bars form (tick-based charts). No anchor is stored in the right margin any more: the
+//                         right-hand base anchor sits on the last closed bar and the rest is stored as ExtensionBars.
+//                         - New public ExtensionBars property (hidden): bars the channel continues past its
+//                           right-hand base anchor. Indicators reading where the channel ends must add it.
+//                         - Channel Offset anchor now stored at the left base corner's time.
 //   v1.5.0 (2026-11-19) - New "Length Multiplier" setting (default 1.25): after click 3 the channel is lengthened
 //                         by that factor, extending its right-hand end. 1.0 keeps it as drawn. Hand-drawn only.
 //                         - Click 3 can also lengthen the channel: if it is further right than click 2, the
@@ -76,8 +82,12 @@ namespace NinjaTrader.NinjaScript.DrawingTools.icPA
 	///   - Channel ends follow EndStyle: Square (perpendicular in screen space) or Vertical (bar-aligned).
 	///     Parallel corners are the base corners offset along that end direction.
 	///   AnchorChannelOffset can sit anywhere on the parallel line (Draw.PriceActionChannel works with any
-	///   point on it); after a manual edit it is stored at the base start's time so the parallel line
+	///   point on it); after a manual edit it is stored at the left base corner's time so the parallel line
 	///   stays put through zooming and autoscaling.
+	///   - Right margin: anchors are never stored past the last closed bar (future times shift on tick-based
+	///     charts). The right-hand base anchor sits on the last closed bar and ExtensionBars says how many bars
+	///     further the channel continues. Indicators: the lines are fully defined by the anchors; the channel's
+	///     right end = right-hand base anchor's bar + ExtensionBars.
 	///
 	/// Handles (when selected):
 	///   - 4 corner handles (circles): length + width. Movement along the lines changes length,
@@ -209,6 +219,7 @@ namespace NinjaTrader.NinjaScript.DrawingTools.icPA
 				ExtendRight = false;
 				EndStyle = PriceActionChannelEndStyle.Square;
 				LengthMultiplier = 1.25;
+				ExtensionBars = 0;
 			}
 			else if (State == State.Terminated)
 			{
@@ -241,6 +252,15 @@ namespace NinjaTrader.NinjaScript.DrawingTools.icPA
 		}
 
 		public override bool SupportsAlerts { get { return false; } }
+
+		/// <summary>
+		/// How many bars the channel continues past its right-hand base anchor (into the right margin).
+		/// The lines themselves are fully defined by the anchors; this only sets where the channel stops:
+		/// right end = the bar of the right-hand base anchor + ExtensionBars (can be fractional).
+		/// Anchors are never stored in the right margin, because future times shift on tick-based charts.
+		/// </summary>
+		[Browsable(false)]
+		public double ExtensionBars { get; set; }
 		#endregion
 
 		#region Properties
@@ -386,12 +406,47 @@ namespace NinjaTrader.NinjaScript.DrawingTools.icPA
 			return g;
 		}
 
+		// Screen geometry of the full channel: the anchors, plus ExtensionBars added to the right-hand end
+		// along the base line (the part of the channel that runs into the right margin).
 		private ChannelGeometry GetGeometry(ChartControl chartControl, ChartPanel chartPanel, ChartScale chartScale)
 		{
-			return CalculateGeometry(
-				AnchorBaseStart.GetPoint(chartControl, chartPanel, chartScale),
-				AnchorBaseEnd.GetPoint(chartControl, chartPanel, chartScale),
-				AnchorChannelOffset.GetPoint(chartControl, chartPanel, chartScale));
+			System.Windows.Point p1 = AnchorBaseStart.GetPoint(chartControl, chartPanel, chartScale);
+			System.Windows.Point p2 = AnchorBaseEnd.GetPoint(chartControl, chartPanel, chartScale);
+			System.Windows.Point p3 = AnchorChannelOffset.GetPoint(chartControl, chartPanel, chartScale);
+
+			if (ExtensionBars > 0.0001)
+			{
+				double spacing = chartControl.Properties.BarDistance;
+				double dx = p2.X - p1.X;
+				if (spacing > 0.01 && Math.Abs(dx) > 0.5)
+				{
+					double slope = (p2.Y - p1.Y) / dx;
+					double add = ExtensionBars * spacing;
+					if (dx > 0)
+						p2 = new System.Windows.Point(p2.X + add, p2.Y + (slope * add));
+					else
+						p1 = new System.Windows.Point(p1.X + add, p1.Y + (slope * add));
+				}
+			}
+
+			return CalculateGeometry(p1, p2, p3);
+		}
+
+		// Screen X of the last closed bar and the pixel distance between bars. The forming bar is skipped
+		// because its time stamp keeps changing on tick-based charts.
+		private bool TryGetLastClosedBar(ChartControl chartControl, out float lastClosedX, out float barSpacing)
+		{
+			lastClosedX = 0f;
+			barSpacing = (float)chartControl.Properties.BarDistance;
+
+			ChartBars chartBars = GetAttachedToChartBars();
+			if (chartBars == null && chartControl.BarsArray != null && chartControl.BarsArray.Count > 0)
+				chartBars = chartControl.BarsArray[0];
+			if (chartBars == null || chartBars.Bars == null || chartBars.Bars.Count < 2 || barSpacing <= 0.01f)
+				return false;
+
+			lastClosedX = (float)chartControl.GetXByBarIndex(chartBars, chartBars.Bars.Count - 2);
+			return true;
 		}
 
 		// Returns a copy with the lines pushed to the panel edges (render, hit test and culling only)
@@ -424,8 +479,8 @@ namespace NinjaTrader.NinjaScript.DrawingTools.icPA
 			else { a = left; b = right; }
 		}
 
-		// Writes a new channel back to the anchors. The channel offset anchor is stored on the parallel
-		// line at the base start's time, which keeps the parallel line stable through zoom/autoscale.
+		// Writes a new channel (full screen positions) back to the anchors. The channel offset anchor is stored on
+		// the parallel line at the LEFT base corner's time: always a real bar, and stable through zoom/autoscale.
 		private void ApplyAnchors(Vector2 baseStart, Vector2 baseEnd, Vector2 pointOnParallel, ChartControl chartControl, ChartScale chartScale)
 		{
 			System.Windows.Point offsetPt;
@@ -434,16 +489,49 @@ namespace NinjaTrader.NinjaScript.DrawingTools.icPA
 			{
 				float slope = (baseEnd.Y - baseStart.Y) / dx;
 				float verticalOffset = pointOnParallel.Y - LineY(baseStart, slope, pointOnParallel.X);
-				offsetPt = new System.Windows.Point(baseStart.X, baseStart.Y + verticalOffset);
+				Vector2 left = dx > 0 ? baseStart : baseEnd;
+				offsetPt = new System.Windows.Point(left.X, left.Y + verticalOffset);
 			}
 			else
 			{
 				offsetPt = new System.Windows.Point(pointOnParallel.X, pointOnParallel.Y);
 			}
 
+			StoreBaseAnchors(baseStart, baseEnd, chartControl, chartScale);
+			AnchorChannelOffset.UpdateFromPoint(offsetPt, chartControl, chartScale);
+		}
+
+		// Writes the base line to AnchorBaseStart/AnchorBaseEnd without ever leaving an anchor in the right margin.
+		// Anchors are stored as times, and on tick-based charts NinjaTrader can only estimate the time of a bar that
+		// doesn't exist yet: when the next bar closes, that estimate changes and the anchor jumps to another bar.
+		// So the right-hand end is stored on the last closed bar (on the same line) and the rest becomes ExtensionBars.
+		private void StoreBaseAnchors(Vector2 baseStart, Vector2 baseEnd, ChartControl chartControl, ChartScale chartScale)
+		{
+			double extension = 0;
+			float dx = baseEnd.X - baseStart.X;
+			float lastClosedX, barSpacing;
+
+			if (Math.Abs(dx) > 0.5f && TryGetLastClosedBar(chartControl, out lastClosedX, out barSpacing))
+			{
+				bool endIsRight = dx > 0;
+				Vector2 right = endIsRight ? baseEnd : baseStart;
+				Vector2 left = endIsRight ? baseStart : baseEnd;
+
+				// Only when the left end sits on real bars; otherwise keep the plain anchors
+				if (right.X > lastClosedX + 0.5f && left.X < lastClosedX - MinSpanPx)
+				{
+					float slope = (baseEnd.Y - baseStart.Y) / dx;
+					Vector2 clipped = new Vector2(lastClosedX, LineY(left, slope, lastClosedX));
+					extension = (right.X - lastClosedX) / barSpacing;
+
+					if (endIsRight) baseEnd = clipped;
+					else baseStart = clipped;
+				}
+			}
+
+			ExtensionBars = extension;
 			AnchorBaseStart.UpdateFromPoint(new System.Windows.Point(baseStart.X, baseStart.Y), chartControl, chartScale);
 			AnchorBaseEnd.UpdateFromPoint(new System.Windows.Point(baseEnd.X, baseEnd.Y), chartControl, chartScale);
-			AnchorChannelOffset.UpdateFromPoint(offsetPt, chartControl, chartScale);
 		}
 
 		private static bool TryRotateTarget(Vector2 pivot, Vector2 handle, out Vector2 newMidEnd)
@@ -704,7 +792,8 @@ namespace NinjaTrader.NinjaScript.DrawingTools.icPA
 				case DrawingState.Building:
 					if (currentBuildStep == BuildStep.NotStarted)
 					{
-						// Click 1: AnchorBaseStart set
+						// Click 1: AnchorBaseStart set (a template may carry an old ExtensionBars value)
+						ExtensionBars = 0;
 						dataPoint.CopyDataValues(AnchorBaseStart);
 						dataPoint.CopyDataValues(AnchorBaseEnd);
 						dataPoint.CopyDataValues(AnchorChannelOffset);
@@ -724,6 +813,15 @@ namespace NinjaTrader.NinjaScript.DrawingTools.icPA
 						dataPoint.CopyDataValues(AnchorBaseEnd);
 						dataPoint.CopyDataValues(AnchorChannelOffset);
 
+						// If click 2 is in the right margin, move it onto the last closed bar + ExtensionBars now,
+						// so the preview can't jump when a bar closes while the width is being set
+						{
+							ChannelGeometry baseOnly = GetGeometry(chartControl, chartPanel, chartScale);
+							AnchorBaseStart.IsEditing = true;
+							StoreBaseAnchors(baseOnly.BaseStart, baseOnly.BaseEnd, chartControl, chartScale);
+							AnchorBaseStart.IsEditing = false;
+						}
+
 						AnchorBaseEnd.IsEditing = false;
 						AnchorChannelOffset.IsEditing = true;
 						currentBuildStep = BuildStep.SettingChannelOffset;
@@ -733,18 +831,17 @@ namespace NinjaTrader.NinjaScript.DrawingTools.icPA
 						// Click 3: AnchorChannelOffset locked
 						dataPoint.CopyDataValues(AnchorChannelOffset);
 
-						// Lengthen the right-hand end to the further of: length x Length Multiplier, or this click
-						// (hand-drawn channels only; never shortens)
+						// Lengthen the right-hand end (click 3 reach, then Length Multiplier; never shortens), then
+						// always rewrite the anchors so none is left in the right margin (click 3 itself may be there)
 						ChannelGeometry drawn = GetGeometry(chartControl, chartPanel, chartScale);
-						ChannelGeometry lengthened;
-						if (TryExtendLength(drawn, (float)mousePt.X, true, out lengthened))
-						{
-							foreach (ChartAnchor anchor in Anchors)
-								anchor.IsEditing = true;
-							ApplyAnchors(lengthened.BaseStart, lengthened.BaseEnd, lengthened.ParallelStart, chartControl, chartScale);
-							foreach (ChartAnchor anchor in Anchors)
-								anchor.IsEditing = false;
-						}
+						ChannelGeometry final;
+						TryExtendLength(drawn, (float)mousePt.X, true, out final);
+
+						foreach (ChartAnchor anchor in Anchors)
+							anchor.IsEditing = true;
+						ApplyAnchors(final.BaseStart, final.BaseEnd, final.ParallelStart, chartControl, chartScale);
+						foreach (ChartAnchor anchor in Anchors)
+							anchor.IsEditing = false;
 
 						AnchorChannelOffset.IsEditing = false;
 
@@ -1198,6 +1295,9 @@ namespace NinjaTrader.NinjaScript.DrawingTools
 				return null;
 
 			DrawingTool.SetDrawingToolCommonValues(channel, tag, isAutoScale, owner, isGlobal);
+
+			// Indicator-drawn channels use exactly the points given (a template may carry an ExtensionBars value)
+			channel.ExtensionBars = 0;
 
 			ChartAnchor baseStart = DrawingTool.CreateChartAnchor(owner, baseStartBarsAgo, baseStartTime, baseStartY);
 			ChartAnchor baseEnd = DrawingTool.CreateChartAnchor(owner, baseEndBarsAgo, baseEndTime, baseEndY);
